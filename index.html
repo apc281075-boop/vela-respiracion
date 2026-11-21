@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vela de respiración</title>
+<style>
+:root{--bg:#0d0b0a;--fg:#f3ece4;--mut:#9a8f84;--acc:#ffb347;--ok:#6fcf97;--bad:#eb5757;--card:#1a1613}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+body{display:flex;flex-direction:column;align-items:center}
+header{padding:14px 16px 0;text-align:center;max-width:420px}
+h1{font-size:20px;margin:0 0 4px;font-weight:600}
+.sub{color:var(--mut);font-size:13px;margin:0;line-height:1.4}
+canvas{width:100%;max-width:420px;height:46vh;min-height:260px;display:block}
+.panel{width:100%;max-width:420px;padding:0 16px 24px}
+.stats{display:flex;gap:8px;margin:0 0 12px}
+.stat{flex:1;background:var(--card);border-radius:10px;padding:8px 4px;text-align:center}
+.stat b{display:block;font-size:22px;font-variant-numeric:tabular-nums}
+.stat span{font-size:11px;color:var(--mut)}
+.meter{position:relative;height:18px;background:var(--card);border-radius:9px;overflow:hidden}
+.zone{position:absolute;top:0;bottom:0;background:rgba(111,207,151,.28);border-left:1px solid var(--ok);border-right:1px solid var(--ok)}
+.fill{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--acc);opacity:.85}
+.mark{position:absolute;top:0;bottom:0;width:3px;background:var(--bad);right:0}
+.legend{display:flex;justify-content:space-between;font-size:11px;color:var(--mut);margin-top:4px}
+.msg{text-align:center;min-height:44px;margin:10px 0;font-size:15px;line-height:1.4}
+button{width:100%;padding:14px;border:0;border-radius:12px;background:var(--acc);color:#1a1209;font-size:16px;font-weight:600;cursor:pointer}
+button.sec{background:#2a241f;color:var(--fg);margin-top:8px;font-weight:500}
+label{display:flex;justify-content:space-between;font-size:13px;color:var(--mut);margin-top:16px}
+input[type=range]{width:100%;accent-color:var(--acc)}
+.hidden{display:none}
+details{margin-top:16px;color:var(--mut);font-size:13px;line-height:1.5}
+summary{cursor:pointer;color:var(--fg)}
+</style>
+</head>
+<body>
+<header>
+  <h1>Vela de respiración</h1>
+  <p class="sub">Sopla hacia el micrófono con suavidad para que la llama se incline y se quede en la zona verde. Si soplas demasiado fuerte, se apaga.</p>
+</header>
+
+<canvas id="c"></canvas>
+
+<div class="panel">
+  <div class="stats">
+    <div class="stat"><b id="sCur">0.0</b><span>Exhalación (s)</span></div>
+    <div class="stat"><b id="sBest">0.0</b><span>Mejor (s)</span></div>
+    <div class="stat"><b id="sOuts">0</b><span>Apagadas</span></div>
+  </div>
+
+  <div class="meter"><div class="zone" id="zone"></div><div class="fill" id="fill"></div><div class="mark"></div></div>
+  <div class="legend"><span>nada</span><span>zona suave</span><span>se apaga</span></div>
+
+  <div class="msg" id="msg">Pulsa el botón y da permiso al micrófono.</div>
+
+  <button id="start">Encender y empezar</button>
+  <button id="relight" class="hidden">Volver a encender</button>
+  <button id="recal" class="sec hidden">Recalibrar ruido ambiente</button>
+
+  <label><span>Fuerza para apagarla</span><span id="thrLbl">5</span></label>
+  <input type="range" id="thr" min="1" max="10" step="1" value="5">
+
+  <label><span>Anchura de la zona verde</span><span id="zLbl">Media</span></label>
+  <input type="range" id="zw" min="1" max="3" step="1" value="2">
+
+  <details>
+    <summary>Cómo usarlo</summary>
+    <p>Coloca el móvil a 20–30 cm de la boca, con el micrófono (normalmente en la parte de abajo) hacia ti. Inspira por la nariz y exhala lento y continuo, como si quisieras que la llama bailara sin llegar a apagarse.</p>
+    <p>El contador solo sube mientras el soplido está en la zona verde. Si se sale un momento no pasa nada, pero si se apaga la vela, esa exhalación no cuenta.</p>
+    <p>Si la vela se apaga con demasiada facilidad, sube "Fuerza para apagarla". Si cuesta moverla, bájala o acércate más. Recalibra si cambia el ruido de la sala.</p>
+  </details>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('c'),g=cv.getContext('2d');
+let W,H;
+function resize(){const d=window.devicePixelRatio||1;W=cv.clientWidth;H=cv.clientHeight;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0)}
+addEventListener('resize',resize);resize();
+
+// ---------- audio ----------
+let actx,an,buf,floor=0.002,running=false,calib=null;
+function rms(){an.getFloatTimeDomainData(buf);let s=0;for(let i=0;i<buf.length;i++)s+=buf[i]*buf[i];return Math.sqrt(s/buf.length)}
+
+async function startAudio(){
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    actx=new (window.AudioContext||window.webkitAudioContext)();
+    if(actx.state==='suspended')await actx.resume();
+    const src=actx.createMediaStreamSource(stream);
+    const lp=actx.createBiquadFilter();lp.type='lowpass';lp.frequency.value=900; // el soplido es sobre todo ruido grave
+    an=actx.createAnalyser();an.fftSize=1024;buf=new Float32Array(an.fftSize);
+    src.connect(lp);lp.connect(an);
+    running=true;
+    $('start').classList.add('hidden');$('recal').classList.remove('hidden');
+    calibrate();
+  }catch(e){
+    msg('No he podido usar el micrófono ('+(e.name||'error')+'). Abre este archivo en Chrome o Safari y permite el acceso al micrófono.');
+  }
+}
+function calibrate(){calib={t:0,vals:[]};msg('Calibrando el ruido ambiente… no soples durante 2 segundos.')}
+
+// ---------- state ----------
+const ZONES={1:[.30,.70],2:[.20,.80],3:[.12,.88]};
+let thr=thrFrom(5),zone=ZONES[2];
+let smooth=0,lv=0,lit=true,I=1,over=0,cur=0,best=0,outs=0,lastIn=-9,smoke=[],smokeT=0;
+function thrFrom(v){return 0.012*Math.pow(1.5,v-1)}
+function msg(t){$('msg').textContent=t}
+function setZoneUI(){$('zone').style.left=(zone[0]*100)+'%';$('zone').style.width=((zone[1]-zone[0])*100)+'%'}
+setZoneUI();
+$('thr').oninput=e=>{thr=thrFrom(+e.target.value);$('thrLbl').textContent=e.target.value};
+$('zw').oninput=e=>{zone=ZONES[e.target.value];$('zLbl').textContent=['','Estrecha','Media','Ancha'][e.target.value];setZoneUI()};
+$('start').onclick=startAudio;
+$('recal').onclick=calibrate;
+$('relight').onclick=()=>{lit=true;over=0;cur=0;$('relight').classList.add('hidden');msg('Vela encendida. Exhala suave y continuo.')};
+
+function extinguish(){
+  lit=false;outs++;$('sOuts').textContent=outs;cur=0;smokeT=2.2;
+  $('relight').classList.remove('hidden');
+  msg('¡Apagada! Demasiada fuerza. Vuelve a encenderla y prueba con un soplido más suave.');
+  if(navigator.vibrate)try{navigator.vibrate(80)}catch(e){}
+}
+
+// ---------- loop ----------
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(.05,(now-last)/1000);last=now;const t=now/1000;
+  if(running){
+    const r=rms();
+    if(calib){
+      calib.vals.push(r);calib.t+=dt;
+      if(calib.t>2){const v=calib.vals.sort((a,b)=>a-b);floor=v[Math.floor(v.length*.9)]*1.4+0.0008;calib=null;msg('Listo. Inspira por la nariz y exhala suave hacia la vela.')}
+    }else{
+      const adj=Math.max(0,r-floor);
+      smooth+=(adj-smooth)*(adj>smooth?.35:.12);
+      lv=smooth/thr;
+      if(lit){
+        over=lv>=1?over+dt:0;
+        if(over>.12)extinguish();
+        else{
+          const inZ=lv>=zone[0]&&lv<=zone[1];
+          if(inZ){cur+=dt;lastIn=t}
+          else if(t-lastIn>.4&&cur>0){if(cur>best){best=cur;$('sBest').textContent=best.toFixed(1)}cur=0}
+          if(cur>best){best=cur;$('sBest').textContent=best.toFixed(1)}
+          if(lv>zone[1])msg('¡Cuidado, demasiado fuerte!');
+          else if(inZ)msg(cur>3?'Muy bien, mantenlo… '+cur.toFixed(0)+' s':'Así. Mantén el flujo constante.');
+          else if(cur===0&&t-lastIn>1.5)msg('Exhala suave y continuo hacia la vela.');
+        }
+      }
+    }
+    $('fill').style.width=Math.min(100,lv*100)+'%';
+    $('sCur').textContent=cur.toFixed(1);
+  }
+  I+=((lit?1:0)-I)*(lit?dt*3:dt*14);
+  draw(t,dt);
+  requestAnimationFrame(frame);
+}
+
+// ---------- drawing ----------
+function flamePath(w,h){g.beginPath();g.moveTo(0,-h);g.bezierCurveTo(w*.9,-h*.5,w*1.1,h*.05,0,h*.12);g.bezierCurveTo(-w*1.1,h*.05,-w*.9,-h*.5,0,-h);g.closePath()}
+function draw(t,dt){
+  g.clearRect(0,0,W,H);
+  const u=Math.min(W,H)/100,cx=W/2,top=H*.66,bw=24*u,wx=cx+.3*u,wy=top-5*u;
+  const L=Math.min(lit?lv:0,1.3);
+  if(I>.01){const fy=wy-12*u,gr=g.createRadialGradient(cx,fy,0,cx,fy,70*u);gr.addColorStop(0,`rgba(255,170,80,${.3*I*(1-.4*Math.min(L,1))})`);gr.addColorStop(1,'rgba(255,170,80,0)');g.fillStyle=gr;g.fillRect(0,0,W,H)}
+  const bg=g.createLinearGradient(cx-bw/2,0,cx+bw/2,0);bg.addColorStop(0,'#bfb29b');bg.addColorStop(.45,'#f4ead8');bg.addColorStop(1,'#a99c86');
+  g.fillStyle=bg;g.fillRect(cx-bw/2,top,bw,H-top+2);
+  g.fillStyle='#fff3df';g.beginPath();g.ellipse(cx,top,bw/2,2.4*u,0,0,7);g.fill();
+  g.strokeStyle='#2b211a';g.lineWidth=1.2*u;g.lineCap='round';g.beginPath();g.moveTo(cx,top);g.quadraticCurveTo(cx+.8*u,top-2.5*u,wx,wy);g.stroke();
+  if(I>.01){g.fillStyle=`rgba(255,120,40,${.9*I})`;g.beginPath();g.arc(wx,wy,.9*u,0,7);g.fill()}
+  if(I>.01){
+    const fl=Math.sin(t*9)*.04+Math.sin(t*23.3)*.03*(.3+L)+Math.sin(t*41)*.025*L;
+    const h=26*u*(1-.4*Math.min(L,1)+fl)*I,w=5.5*u*(1+.25*Math.min(L,1))*(.6+.4*I);
+    const lean=L*.85+Math.sin(t*17)*.12*L+Math.sin(t*3)*.03;
+    g.save();g.translate(wx,wy+1*u);g.rotate(lean);g.globalCompositeOperation='lighter';
+    flamePath(w,h);let gr=g.createLinearGradient(0,h*.12,0,-h);gr.addColorStop(0,'rgba(80,120,255,.55)');gr.addColorStop(.18,'rgba(255,140,40,.85)');gr.addColorStop(.7,'rgba(255,90,20,.55)');gr.addColorStop(1,'rgba(255,60,10,0)');g.fillStyle=gr;g.fill();
+    flamePath(w*.55,h*.62);gr=g.createLinearGradient(0,h*.1,0,-h*.62);gr.addColorStop(0,'rgba(120,160,255,.4)');gr.addColorStop(.25,'rgba(255,245,210,.95)');gr.addColorStop(1,'rgba(255,220,120,.15)');g.fillStyle=gr;g.fill();
+    g.restore();
+  }
+  if(smokeT>0){smokeT-=dt;if(Math.random()<.6)smoke.push({x:wx,y:wy,vx:(Math.random()-.5)*4*u,vy:-(8+Math.random()*6)*u,r:1.2*u,a:.5})}
+  for(const p of smoke){p.x+=p.vx*dt+Math.sin(p.y*.05)*.3;p.y+=p.vy*dt;p.r+=3*u*dt;p.a-=.18*dt;
+    if(p.a>0){g.fillStyle=`rgba(170,165,160,${p.a})`;g.beginPath();g.arc(p.x,p.y,p.r,0,7);g.fill()}}
+  smoke=smoke.filter(p=>p.a>0);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
